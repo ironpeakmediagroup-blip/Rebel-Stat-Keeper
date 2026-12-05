@@ -454,7 +454,7 @@
     $('court').innerHTML = slots.map((n, i) => `<div class="slot${n == null ? ' empty' : ''}" data-slot="${i}">` +
       (n == null ? `<span class="slot-empty">Drop a starter</span>` : tile(byNum(n), selected === n ? ' sel' : '')) + `<span class="swap-ring"></span></div>`).join('');
     const filled = slots.filter(n => n != null).length;
-    $('court-hint').textContent = filled < COURT_SIZE ? 'Drag starters from the roster into the five boxes.' : 'Sub: drag a player from the bench onto a box and hold for a second.';
+    $('court-hint').textContent = filled < COURT_SIZE ? 'Drag starters from the roster into the five boxes.' : 'Sub: tap the player on the floor, then tap the sub (drag + hold still works).';
   }
   function renderRoster() {
     const onCourt = new Set(slots.filter(n => n != null));
@@ -527,7 +527,36 @@
     if (from >= 0) slots[from] = prev; // dragging between boxes swaps them
     slots[i] = n;
     save(); selected = null; renderAll();
-    if (prev != null && from < 0) toast('Sub: ' + label(n) + ' in for ' + label(prev), null);
+    if (prev != null && from < 0) {
+      // TAPSUB-2026-12-05: a real sub (bench player in for a floor player) also goes to OBS's sub graphic
+      queueSub(n, prev);
+      toast('Sub: ' + label(n) + ' in for ' + label(prev), () => {
+        if (slots[i] === n) { slots[i] = prev; unqueueSub(n, prev); save(); renderAll(); }
+      });
+    }
+  }
+  // ── Sub → OBS (TAPSUB-2026-12-05) ────────────────────────────────────
+  // Subs made within SUB_BATCH_MS of each other are sent as ONE sub event (several players
+  // checking in at the same dead ball = one graphic). The dock shows it with its usual sub graphic.
+  const SUB_BATCH_MS = 2500;
+  let subPending = [], subTimer = null, lastSub = null;
+  function queueSub(inN, outN) {
+    // chain: A out/B in then B out/C in → A out/C in; A out/B in then B out/A in → cancels
+    const j = subPending.findIndex(x => x.in === outN);
+    if (j >= 0) { const o = subPending[j].out; subPending.splice(j, 1); if (o !== inN) subPending.push({ in: inN, out: o }); }
+    else subPending.push({ in: inN, out: outN });
+    clearTimeout(subTimer); subTimer = setTimeout(flushSubs, SUB_BATCH_MS);
+  }
+  function unqueueSub(inN, outN) {
+    const j = subPending.findIndex(x => x.in === inN && x.out === outN);
+    if (j >= 0) subPending.splice(j, 1);
+  }
+  function flushSubs() {
+    subTimer = null;
+    if (!subPending.length) return;
+    lastSub = { id: Date.now() + '-' + Math.random().toString(36).slice(2, 7), at: Date.now(), pairs: subPending.map(x => ({ in: x.in, out: x.out })) };
+    subPending = [];
+    updatedAt = Date.now(); publish(true);
   }
   function flash(stat) {
     const el = document.querySelector(`.sbox[data-stat="${stat}"]`);
@@ -588,7 +617,16 @@
   document.addEventListener('pointerup', (ev) => {
     if (!drag) return;
     const d = drag, target = d.over;
-    if (!d.moved) { endDrag(); selected = selected === d.n ? null : d.n; renderCourt(); renderRoster(); return; }
+    if (!d.moved) {
+      endDrag();
+      // TAPSUB-2026-12-05: tap a floor player, then a bench player (either order) = sub
+      if (selected != null && selected !== d.n) {
+        const a = slots.indexOf(selected), b = slots.indexOf(d.n);
+        if (a >= 0 && b < 0) { placeInSlot(d.n, a); return; }
+        if (b >= 0 && a < 0) { placeInSlot(selected, b); return; }
+      }
+      selected = selected === d.n ? null : d.n; renderCourt(); renderRoster(); return;
+    }
     endDrag();
     if (!target) return;
     if (target.dataset.stat) record(d.n, target.dataset.stat);
@@ -625,7 +663,7 @@
     $('ng-no').onclick = () => renderNewGame(false);
     $('ng-yes').onclick = () => {
       const old = { events, slots: slots.slice(), pog };
-      events = []; slots = emptySlots(); pog = null; save(); renderAll(); renderNewGame(false);
+      events = []; slots = emptySlots(); pog = null; subPending = []; clearTimeout(subTimer); save(); renderAll(); renderNewGame(false);
       toast('New game started', () => { events = old.events; slots = old.slots; pog = old.pog; save(); renderAll(); });
     };
   }
@@ -665,20 +703,22 @@
       const st = {}; Object.entries(s[p.n] || {}).forEach(([k, v]) => { if (v) st[k] = v; });
       return { id: p.n, name: p.name, number: String(p.n), stats: st };
     });
-    return { basketball: { teamName: 'Rebels', team: VARIANT, roster: list, pog: { pog: pog == null ? -1 : pog } }, _updatedAt: updatedAt };
+    return { basketball: { teamName: 'Rebels', team: VARIANT, roster: list, pog: { pog: pog == null ? -1 : pog },
+      floor: slots.filter(n => n != null), sub: lastSub }, _updatedAt: updatedAt };
   }
   let inFlight = false, failStreak = 0;
   function setSync(ok, text) { $('sync-dot').className = 'sync-dot' + (ok ? ' on' : ''); $('sync-text').textContent = text; }
-  function publish() {
+  let forceAgain = false;
+  function publish(force) {
     const st = payload();
     try { new BroadcastChannel(CHANNEL).postMessage(st); } catch (e) {}
     try { localStorage.setItem(CHANNEL, JSON.stringify(st)); } catch (e) {}
     if (location.protocol === 'file:') { setSync(false, 'Offline copy'); return; }
-    if (inFlight) return;
+    if (inFlight) { if (force) forceAgain = true; return; }
     inFlight = true;
     fetch('/api/publish-stat', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ channel: CHANNEL, state: st }) })
-      .then(res => { inFlight = false; if (!res.ok) throw new Error(res.status); failStreak = 0; setSync(true, 'Live to OBS'); })
-      .catch(() => { inFlight = false; failStreak++; setSync(false, failStreak > 1 ? 'Not reaching OBS — check Wi-Fi' : 'Syncing…'); });
+      .then(res => { inFlight = false; if (forceAgain) { forceAgain = false; setTimeout(() => publish(true), 0); } if (!res.ok) throw new Error(res.status); failStreak = 0; setSync(true, 'Live to OBS'); })
+      .catch(() => { inFlight = false; if (forceAgain) { forceAgain = false; setTimeout(() => publish(true), 500); } failStreak++; setSync(false, failStreak > 1 ? 'Not reaching OBS — check Wi-Fi' : 'Syncing…'); });
   }
 
   // ── Share: roster carry-over link + QR (2026-10-07) ──────────────────
