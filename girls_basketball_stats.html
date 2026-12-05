@@ -257,6 +257,18 @@
   .pl.in { opacity: 0.55; }
   .pl.in::after { content: 'ON'; font-size: 10px; font-weight: 800; letter-spacing: 0.1em; color: var(--accent); }
   .pl.sel { border-color: var(--gold); box-shadow: 0 0 0 2px var(--gold); opacity: 1; }
+  /* SUBQUEUE-APP-2026-12-05: subs waiting at the scorer's table */
+  .pl.wait { border: 2px dashed var(--gold); box-shadow: none; opacity: 1; background: rgba(240, 190, 60, 0.12); }
+  .pl.wait::after { content: 'TABLE'; font-size: 10px; font-weight: 800; letter-spacing: 0.1em; color: var(--gold); margin-left: auto; }
+  .court.outpick .slot .pl { animation: outpick 1.1s ease-in-out infinite; }
+  @keyframes outpick { 50% { box-shadow: 0 0 0 3px rgba(240, 190, 60, 0.75); } }
+  .subq { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin: 10px 0 0; padding: 10px 12px; border-radius: 12px; border: 1px dashed var(--gold); background: rgba(240, 190, 60, 0.10); font-weight: 600; }
+  .subq[hidden] { display: none; }
+  .subq .lbl { font-size: 12px; font-weight: 800; letter-spacing: 0.12em; text-transform: uppercase; color: var(--gold); }
+  .subq .chipw { display: inline-flex; align-items: center; gap: 6px; padding: 6px 6px 6px 10px; border-radius: 999px; background: var(--surface-2); border: 1px solid var(--gold); font-weight: 700; }
+  .subq .chipw button { border: 0; background: transparent; color: var(--muted); font-size: 16px; line-height: 1; padding: 2px 6px; cursor: pointer; }
+  .subq .tip { color: var(--muted); font-size: 13px; }
+  .subq .clr { margin-left: auto; border: 1px solid var(--line); background: transparent; color: var(--fg); border-radius: 8px; padding: 6px 10px; font-weight: 700; cursor: pointer; }
   .pl.dragging { opacity: 0.35; }
   .pl.ghost { position: fixed; left: 0; top: 0; z-index: 50; pointer-events: none; opacity: 0.95; box-shadow: 0 12px 30px rgba(0,0,0,0.5); border-color: var(--accent); }
   .two { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 18px; }
@@ -308,6 +320,7 @@
     <section class="court-wrap">
       <div class="sec-head"><h2>On the floor</h2><span class="hint small" id="court-hint">Drag starters from the roster into the five boxes.</span></div>
       <div class="court" id="court"></div>
+      <div class="subq" id="subq" hidden></div>
     </section>
     <section>
       <div class="sec-head"><h2>Drag a player onto what she did</h2></div>
@@ -449,16 +462,26 @@
 
   // ── Render ───────────────────────────────────────────────────────────
   let selected = null; // tap-to-select fallback
+  let waiting = [];     // SUBQUEUE-APP-2026-12-05: bench players tapped as they reach the table, in order
   function renderCourt() {
     slots = slots.map(n => (n != null && byNum(n)) ? n : null);
     $('court').innerHTML = slots.map((n, i) => `<div class="slot${n == null ? ' empty' : ''}" data-slot="${i}">` +
       (n == null ? `<span class="slot-empty">Drop a starter</span>` : tile(byNum(n), selected === n ? ' sel' : '')) + `<span class="swap-ring"></span></div>`).join('');
     const filled = slots.filter(n => n != null).length;
-    $('court-hint').textContent = filled < COURT_SIZE ? 'Drag starters from the roster into the five boxes.' : 'Sub: tap the player on the floor, then tap the sub (drag + hold still works).';
+    waiting = waiting.filter(n => byNum(n) && slots.indexOf(n) < 0);
+    $('court-hint').textContent = filled < COURT_SIZE ? 'Drag starters from the roster into the five boxes.'
+      : waiting.length ? 'Tap who’s going OUT — subs at the table go in, in the order you tapped them.'
+      : 'Sub: tap subs as they reach the table, then who’s going out (or tap the floor player, then the sub).';
+    $('court').classList.toggle('outpick', waiting.length > 0);
+    const q = $('subq');
+    q.hidden = !waiting.length;
+    q.innerHTML = waiting.length ? `<span class="lbl">At the table</span>` +
+      waiting.map((n, i) => `<span class="chipw">${esc(label(n))}<button type="button" data-unwait="${i}" aria-label="Remove">✕</button></span>`).join('') +
+      `<span class="tip">tap who’s going out</span><button type="button" class="clr" id="subq-clear">Clear</button>` : '';
   }
   function renderRoster() {
     const onCourt = new Set(slots.filter(n => n != null));
-    $('roster-list').innerHTML = roster.length ? roster.map(p => tile(p, (onCourt.has(p.n) ? ' in' : '') + (selected === p.n ? ' sel' : ''))).join('')
+    $('roster-list').innerHTML = roster.length ? roster.map(p => tile(p, (onCourt.has(p.n) ? ' in' : '') + (waiting.indexOf(p.n) >= 0 ? ' wait' : (selected === p.n ? ' sel' : '')))).join('')
       : '<p class="empty">Add players on the Roster tab.</p>';
   }
   function renderStatBoxes() {
@@ -513,6 +536,7 @@
   // ── Actions ──────────────────────────────────────────────────────────
   function record(n, stat) {
     const e = { id: nextId++, player: n, stat };
+    waiting = waiting.filter(x => x !== n);
     events.push(e); save();
     selected = null; renderAll();
     flash(stat);
@@ -521,6 +545,7 @@
     toast(label(n) + ' · ' + STAT[stat].label + extra, () => { events = events.filter(x => x.id !== e.id); save(); renderAll(); });
   }
   function placeInSlot(n, i) {
+    waiting = waiting.filter(x => x !== n);
     const prev = slots[i];
     const from = slots.indexOf(n);
     if (from === i) return;
@@ -539,12 +564,13 @@
   // Subs made within SUB_BATCH_MS of each other are sent as ONE sub event (several players
   // checking in at the same dead ball = one graphic). The dock shows it with its usual sub graphic.
   const SUB_BATCH_MS = 2500;
-  let subPending = [], subTimer = null, lastSub = null;
+  let subPending = [], subTimer = null, lastSub = null, lastPairAt = 0;
   function queueSub(inN, outN) {
     // chain: A out/B in then B out/C in → A out/C in; A out/B in then B out/A in → cancels
     const j = subPending.findIndex(x => x.in === outN);
     if (j >= 0) { const o = subPending[j].out; subPending.splice(j, 1); if (o !== inN) subPending.push({ in: inN, out: o }); }
     else subPending.push({ in: inN, out: outN });
+    lastPairAt = Date.now();
     clearTimeout(subTimer); subTimer = setTimeout(flushSubs, SUB_BATCH_MS);
   }
   function unqueueSub(inN, outN) {
@@ -554,6 +580,8 @@
   function flushSubs() {
     subTimer = null;
     if (!subPending.length) return;
+    // SUBQUEUE-APP: hold the graphic while subs are still waiting to be paired, so one check-in = one graphic
+    if (waiting.length && Date.now() - lastPairAt < 10000) { subTimer = setTimeout(flushSubs, 700); return; }
     lastSub = { id: Date.now() + '-' + Math.random().toString(36).slice(2, 7), at: Date.now(), pairs: subPending.map(x => ({ in: x.in, out: x.out })) };
     subPending = [];
     updatedAt = Date.now(); publish(true);
@@ -619,11 +647,22 @@
     const d = drag, target = d.over;
     if (!d.moved) {
       endDrag();
-      // TAPSUB-2026-12-05: tap a floor player, then a bench player (either order) = sub
-      if (selected != null && selected !== d.n) {
-        const a = slots.indexOf(selected), b = slots.indexOf(d.n);
-        if (a >= 0 && b < 0) { placeInSlot(d.n, a); return; }
-        if (b >= 0 && a < 0) { placeInSlot(selected, b); return; }
+      const fl = slots.indexOf(d.n), full = slots.every(x => x != null);
+      if (fl >= 0) {
+        // SUBQUEUE-APP-2026-12-05: floor tap with subs waiting = first one in the queue goes in for her
+        if (waiting.length) { selected = null; placeInSlot(waiting[0], fl); return; }
+        // TAPSUB-2026-12-05: bench player selected, then floor player = sub
+        if (selected != null && selected !== d.n && slots.indexOf(selected) < 0) { placeInSlot(selected, fl); return; }
+      } else {
+        // TAPSUB: floor player selected, then bench player = sub right away
+        if (selected != null && slots.indexOf(selected) >= 0 && !waiting.length) { placeInSlot(d.n, slots.indexOf(selected)); return; }
+        if (full) {
+          // SUBQUEUE-APP: bench tap = she's at the table (tap again to take her off)
+          const w = waiting.indexOf(d.n);
+          if (w >= 0) { waiting.splice(w, 1); if (selected === d.n) selected = null; }
+          else if (waiting.length < COURT_SIZE) { waiting.push(d.n); selected = d.n; }
+          renderCourt(); renderRoster(); return;
+        }
       }
       selected = selected === d.n ? null : d.n; renderCourt(); renderRoster(); return;
     }
@@ -637,6 +676,15 @@
     }
   });
   document.addEventListener('pointercancel', endDrag);
+  $('subq').addEventListener('click', (ev) => {
+    const b = ev.target.closest('button'); if (!b) return;
+    ev.stopPropagation();
+    if (b.id === 'subq-clear') waiting = [];
+    else if (b.dataset.unwait != null) waiting.splice(Number(b.dataset.unwait), 1);
+    if (selected != null && slots.indexOf(selected) < 0 && waiting.indexOf(selected) < 0) selected = null;
+    if (subPending.length && !waiting.length) { clearTimeout(subTimer); subTimer = setTimeout(flushSubs, 600); }
+    renderCourt(); renderRoster();
+  });
   // Tap fallback: tap a player, then tap a stat box (or an empty court box).
   document.addEventListener('click', (ev) => {
     if (selected == null) return;
@@ -663,7 +711,7 @@
     $('ng-no').onclick = () => renderNewGame(false);
     $('ng-yes').onclick = () => {
       const old = { events, slots: slots.slice(), pog };
-      events = []; slots = emptySlots(); pog = null; subPending = []; clearTimeout(subTimer); save(); renderAll(); renderNewGame(false);
+      events = []; slots = emptySlots(); pog = null; subPending = []; waiting = []; clearTimeout(subTimer); save(); renderAll(); renderNewGame(false);
       toast('New game started', () => { events = old.events; slots = old.slots; pog = old.pog; save(); renderAll(); });
     };
   }
