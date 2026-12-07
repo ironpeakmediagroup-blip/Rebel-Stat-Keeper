@@ -262,6 +262,12 @@
   .pl.wait::after { content: 'TABLE'; font-size: 10px; font-weight: 800; letter-spacing: 0.1em; color: var(--gold); margin-left: auto; }
   .court.outpick .slot .pl { animation: outpick 1.1s ease-in-out infinite; }
   @keyframes outpick { 50% { box-shadow: 0 0 0 3px rgba(240, 190, 60, 0.75); } }
+  /* STALEGAME-2026-12-05 */
+  .stale { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; margin: 0 0 14px; padding: 12px 14px; border-radius: 12px; border: 2px solid #e5484d; background: rgba(229, 72, 77, 0.14); font-weight: 600; }
+  .stale[hidden] { display: none; }
+  .stale b { color: #ff8a8d; }
+  .stale button { border-radius: 8px; padding: 8px 12px; font-weight: 800; cursor: pointer; border: 1px solid var(--line); background: var(--surface-2); color: var(--fg); }
+  .stale button.go { background: #e5484d; border-color: #e5484d; color: #fff; }
   .subq { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin: 10px 0 0; padding: 10px 12px; border-radius: 12px; border: 1px dashed var(--gold); background: rgba(240, 190, 60, 0.10); font-weight: 600; }
   .subq[hidden] { display: none; }
   .subq .lbl { font-size: 12px; font-weight: 800; letter-spacing: 0.12em; text-transform: uppercase; color: var(--gold); }
@@ -316,6 +322,7 @@
 </header>
 
 <div id="view-game" class="vb">
+  <div class="stale" id="stale" hidden></div>
   <div class="vb-main">
     <section class="court-wrap">
       <div class="sec-head"><h2>On the floor</h2><span class="hint small" id="court-hint">Drag starters from the roster into the five boxes.</span></div>
@@ -335,9 +342,10 @@
       <ul class="log" id="log"></ul>
     </section>
     <section class="panel">
-      <h2>Player of the Game</h2>
-      <div class="pog"><label for="pog-select">Player</label><select id="pog-select"></select></div>
-      <p class="hint small">Shows on the Player of the Game graphic in OBS.</p>
+      <h2>Players of the Game</h2>
+      <div class="pog"><label for="pog-o">Offensive</label><select id="pog-o"></select>
+        <label for="pog-d">Defensive</label><select id="pog-d"></select></div>
+      <p class="hint small">Both show on the Player of the Game graphic in OBS, each with its own sponsor.</p>
     </section>
     <section class="panel">
       <h2>New game</h2>
@@ -423,12 +431,15 @@
   const SWAP_MS = 900;
 
   const emptySlots = () => Array(COURT_SIZE).fill(null);
-  let roster = [], events = [], slots = emptySlots(), pog = null, nextId = 1, updatedAt = Date.now();
+  let roster = [], events = [], slots = emptySlots(), pog = { o: null, d: null }, nextId = 1, updatedAt = Date.now();
+  // ODPOG-2026-12-07: Offensive + Defensive Player of the Game (an old save's single pick becomes the Offensive one)
+  const normPog = (v) => (v && typeof v === 'object') ? { o: v.o ?? null, d: v.d ?? null } : { o: v ?? null, d: null };
   function load() {
     try {
       const s = JSON.parse(localStorage.getItem(KEY)) || JSON.parse(localStorage.getItem('rebels-basketball-stat-tracker'));
       if (s && Array.isArray(s.roster)) {
-        roster = s.roster; events = s.events || []; pog = s.pog ?? null; nextId = s.nextId || 1; updatedAt = s.updatedAt || Date.now();
+        roster = s.roster; events = s.events || []; pog = normPog(s.pog); nextId = s.nextId || 1; updatedAt = s.updatedAt || Date.now();
+        events.forEach(e => { if (!e.at) e.at = updatedAt; });   // STALEGAME: older stats get their last-save time
         if (Array.isArray(s.slots)) slots = s.slots.slice(0, COURT_SIZE).concat(emptySlots()).slice(0, COURT_SIZE);
         else if (Array.isArray(s.court)) slots = s.court.slice(0, COURT_SIZE).concat(emptySlots()).slice(0, COURT_SIZE);
         return;
@@ -525,17 +536,48 @@
   }
   // stats first so the foul badges on the tiles are current
   function renderPog() {
-    const sel = $('pog-select');
-    if (pog != null && !byNum(pog)) pog = null;
-    sel.innerHTML = '<option value="">Not selected</option>' + roster.map(p => `<option value="${p.n}">#${p.n} ${esc(p.name)}</option>`).join('');
-    sel.value = pog == null ? '' : String(pog);
+    pog = normPog(pog);
+    const opts = '<option value="">Not selected</option>' + roster.map(p => `<option value="${p.n}">#${p.n} ${esc(p.name)}</option>`).join('');
+    ['o', 'd'].forEach(k => {
+      if (pog[k] != null && !byNum(pog[k])) pog[k] = null;
+      const sel = $('pog-' + k); sel.innerHTML = opts; sel.value = pog[k] == null ? '' : String(pog[k]);
+    });
   }
-  $('pog-select').onchange = (e) => { pog = e.target.value === '' ? null : Number(e.target.value); save(); toast(pog == null ? 'Player of the Game cleared' : 'Player of the Game: ' + label(pog)); };
-  function renderAll() { renderStats(); renderCourt(); renderRoster(); renderStatBoxes(); renderLog(); renderPog(); }
+  ['o', 'd'].forEach(k => {
+    $('pog-' + k).onchange = (e) => {
+      pog = normPog(pog); pog[k] = e.target.value === '' ? null : Number(e.target.value); save();
+      const what = k === 'o' ? 'Offensive' : 'Defensive';
+      toast(pog[k] == null ? what + ' Player of the Game cleared' : what + ' Player of the Game: ' + label(pog[k]));
+    };
+  });
+  function renderAll() { renderStats(); renderCourt(); renderRoster(); renderStatBoxes(); renderLog(); renderPog(); renderStale(); }
+  // STALEGAME-2026-12-05: stats left over from an earlier day get sent to OBS with tonight's unless a new game is started.
+  let staleOk = null;   // day the operator chose "Keep them" for
+  const dayOf = (t) => { const d = new Date(t); return d.getFullYear() + '-' + (d.getMonth() + 1) + '-' + d.getDate(); };
+  function lastStatTime() {
+    let t = 0; events.forEach(e => { if (e.at && e.at > t) t = e.at; });
+    return t;
+  }
+  function renderStale() {
+    const el = $('stale'); if (!el) return;
+    const t = lastStatTime(), today = dayOf(Date.now());
+    const show = events.length > 0 && t && dayOf(t) !== today && staleOk !== today;
+    el.hidden = !show;
+    if (!show) { el.innerHTML = ''; return; }
+    const when = new Date(t).toLocaleDateString(undefined, { weekday: 'short', month: 'short', day: 'numeric' });
+    el.innerHTML = `<span>⚠️ This device still has <b>${events.length} stats from ${esc(when)}</b>. They go to OBS with tonight’s unless you start a new game.</span>` +
+      `<button class="go" id="stale-new">Start new game</button><button id="stale-keep">Keep them (same game)</button>`;
+    $('stale-new').onclick = () => {
+      const old = { events, slots: slots.slice(), pog };
+      events = []; slots = emptySlots(); pog = { o: null, d: null }; subPending = []; waiting = []; clearTimeout(subTimer); save(); renderAll();
+      toast('New game started', () => { events = old.events; slots = old.slots; pog = old.pog; save(); renderAll(); });
+    };
+    $('stale-keep').onclick = () => { staleOk = today; renderStale(); };
+  }
 
   // ── Actions ──────────────────────────────────────────────────────────
   function record(n, stat) {
-    const e = { id: nextId++, player: n, stat };
+    const e = { id: nextId++, player: n, stat, at: Date.now() };
     waiting = waiting.filter(x => x !== n);
     events.push(e); save();
     selected = null; renderAll();
@@ -711,7 +753,7 @@
     $('ng-no').onclick = () => renderNewGame(false);
     $('ng-yes').onclick = () => {
       const old = { events, slots: slots.slice(), pog };
-      events = []; slots = emptySlots(); pog = null; subPending = []; waiting = []; clearTimeout(subTimer); save(); renderAll(); renderNewGame(false);
+      events = []; slots = emptySlots(); pog = { o: null, d: null }; subPending = []; waiting = []; clearTimeout(subTimer); save(); renderAll(); renderNewGame(false);
       toast('New game started', () => { events = old.events; slots = old.slots; pog = old.pog; save(); renderAll(); });
     };
   }
@@ -747,11 +789,11 @@
   // { basketball: { teamName, team:'boys'|'girls', roster: [{id, name, number, stats:{points,threes,ftm,oreb,dreb,reb,ast,stl,blk,pf}}], pog:{pog} }, _updatedAt }
   function payload() {
     const s = computeStats();
-    const list = roster.filter(p => (s[p.n] && KEYS.some(k => s[p.n][k])) || p.n === pog).map(p => {
+    const list = roster.filter(p => (s[p.n] && KEYS.some(k => s[p.n][k])) || p.n === pog.o || p.n === pog.d).map(p => {
       const st = {}; Object.entries(s[p.n] || {}).forEach(([k, v]) => { if (v) st[k] = v; });
       return { id: p.n, name: p.name, number: String(p.n), stats: st };
     });
-    return { basketball: { teamName: 'Rebels', team: VARIANT, roster: list, pog: { pog: pog == null ? -1 : pog },
+    return { basketball: { teamName: 'Rebels', team: VARIANT, roster: list, pog: { opog: pog.o == null ? -1 : pog.o, dpog: pog.d == null ? -1 : pog.d, pog: pog.o == null ? -1 : pog.o },
       floor: slots.filter(n => n != null), sub: lastSub }, _updatedAt: updatedAt };
   }
   let inFlight = false, failStreak = 0;
